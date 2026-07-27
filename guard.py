@@ -90,7 +90,7 @@ async def pair(args):
     # than any of the other timeouts in this file, which are all pure
     # machine-to-machine calls.
     await asyncio.wait_for(client.connect(), timeout=90)
-    out = await client.get_sound_output()
+    out = await get_true_sound_output(client)
     log("Connected. Key stored in %s" % args.key_file)
     log("Current sound output: %r" % out)
     await client.disconnect()
@@ -110,15 +110,15 @@ async def _dump_call(client, label, coro):
     log("DUMP %s %s: %r" % (_now(), label, result))
 
 
-async def _dump_snapshot(client, label_prefix=""):
+async def _dump_snapshot(client):
     """Run every read-only probe against an already-connected client."""
     # get_power_state/get_sound_output are convenience wrappers bscpylgtv
     # provides on top of the same request() mechanism used for DUMP_REQUESTS
     # below -- functionally no different, just nicer names for common calls.
-    await _dump_call(client, label_prefix + "get_power_state", client.get_power_state())
-    await _dump_call(client, label_prefix + "get_sound_output", client.get_sound_output())
+    await _dump_call(client, "get_power_state", client.get_power_state())
+    await _dump_call(client, "get_sound_output", client.get_sound_output())
     for uri, payload in DUMP_REQUESTS:
-        await _dump_call(client, label_prefix + uri, client.request(uri, payload))
+        await _dump_call(client, uri, client.request(uri, payload))
 
 
 async def dump(args):
@@ -149,13 +149,33 @@ async def dump(args):
             pass
 
 
-async def get_true_sound_output(client):
+def _log_fallback(state, msg):
+    # Log a get_true_sound_output() fallback at most once per process when a
+    # shared state dict is provided (the watch loop's), so a TV whose firmware
+    # permanently lacks audio/getStatus doesn't write the same line every
+    # poll. One-shot callers (--pair, --dump) pass no state and always log.
+    if state is not None:
+        if state.get("fallback_logged"):
+            return
+        state["fallback_logged"] = True
+    log(msg)
+
+
+async def get_true_sound_output(client, state=None):
     """The plain get_sound_output() call can report the intended value even
     while the TV has silently reverted to a different one (a flaky CEC
     handshake with the AV receiver on power-on can leave the TV reporting
     'external_arc' while still routing audio through the panel speakers).
     audio/getStatus reflects the true routing, so it's used as the single
     source of truth here instead of get_sound_output().
+
+    If audio/getStatus is unavailable or returns an unrecognized shape
+    (endpoint availability varies by model/firmware), falls back to
+    get_sound_output() rather than leaving the watchdog silently unable to
+    detect anything: the fallback can't see the Mode B "reports ARC but plays
+    through TV speakers" state, but it still catches the ordinary
+    revert-to-tv_speaker case, and the fallback is logged so the degradation
+    is visible instead of indistinguishable from "everything is fine".
     """
     # Raw shape of a successful audio/getStatus response looks like:
     #   {
@@ -177,15 +197,27 @@ async def get_true_sound_output(client):
     # key, so there was no exception to notice, just a correction check that
     # could never fire. Confirmed live against a real TV before concluding
     # this was actually working.)
-    status = await client.request("audio/getStatus", None)
-    if not isinstance(status, dict):
-        # Defensive: request() is documented to return a dict on success or
-        # raise on failure, but we don't want a surprising response shape to
-        # blow up the whole watch loop -- better to report "unknown" (None)
-        # and let the caller just skip correcting this cycle.
-        return None
-    volume_status = status.get("volumeStatus")
-    return volume_status.get("soundOutput") if isinstance(volume_status, dict) else None
+    try:
+        status = await client.request("audio/getStatus", None)
+    except Exception as e:
+        # Without this except, the exception would sail through check_once()
+        # (which has a finally but no except) into watch()'s blanket
+        # `except Exception: pass` -- turning "this firmware doesn't have the
+        # endpoint" into a watchdog that runs forever, corrects nothing, and
+        # logs nothing.
+        _log_fallback(state,
+                      "audio/getStatus unavailable (%r); falling back to get_sound_output()" % (e,))
+        return await client.get_sound_output()
+    if isinstance(status, dict):
+        volume_status = status.get("volumeStatus")
+        if isinstance(volume_status, dict) and volume_status.get("soundOutput") is not None:
+            return volume_status["soundOutput"]
+    # Same reasoning as the except above, for the non-raising failure mode:
+    # returning None here would make `out == args.wrong` False every poll,
+    # silently disabling correction with nothing in the journal.
+    _log_fallback(state,
+                  "audio/getStatus returned unexpected shape (%r); falling back to get_sound_output()" % (status,))
+    return await client.get_sound_output()
 
 
 async def check_once(args, state):
@@ -210,7 +242,7 @@ async def check_once(args, state):
             # client_key is loaded from keys.sqlite on every subsequent call.
             log("Paired with TV; client key stored in %s" % args.key_file)
 
-        out = await get_true_sound_output(client)
+        out = await get_true_sound_output(client, state)
         if out == args.wrong and not state["set_disabled"]:
             # out == args.wrong (default "tv_speaker") specifically, not
             # "out != args.target" -- so if you've manually switched to some

@@ -91,6 +91,19 @@ TV's own list of valid `soundOutput` values and stops, so you can pick the
 right one. There's also `--wrong` (what to correct away from), `--interval`,
 and `--key-file`.
 
+## Something still sound wrong?
+
+```sh
+sudo venv/bin/python3 guard.py <TV_IP> --dump
+```
+
+prints a one-shot, read-only snapshot of everything the TV reports about
+power state and audio routing — including the raw `audio/getStatus` payload,
+which is the ground truth the watchdog uses (some TVs keep *reporting*
+`external_arc` while actually playing through the panel speakers, and
+`--dump` is how that was caught). It never changes anything, so it's safe to
+run while the service is live.
+
 ## How it behaves
 
 - Logs **only** on pairing and on corrections — journald stays clean
